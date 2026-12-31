@@ -1,0 +1,375 @@
+diff --git a/fftools/ffmpeg.c b/fftools/ffmpeg.c
+index d38acff..a4c33de 100644
+--- a/fftools/ffmpeg.c
++++ b/fftools/ffmpeg.c
+@@ -32,6 +32,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <unistd.h>
+ 
+ #if HAVE_IO_H
+ #include <io.h>
+@@ -1064,5 +1065,11 @@ finish:
+     av_log(NULL, AV_LOG_VERBOSE, "\n");
+     av_log(NULL, AV_LOG_VERBOSE, "Exiting with exit code %d\n", ret);
+ 
++#ifdef __ANDROID__
++    /* The threads of the video chip outlive main(), and the usual clean-up pulls locks
++     * from under them, which ends in a crash after all the work was done. */
++    fflush(NULL);
++    _exit(ret);
++#endif
+     return ret;
+ }
+diff --git a/libavcodec/libsvtav1.c b/libavcodec/libsvtav1.c
+index ab78334..2d6b665 100644
+--- a/libavcodec/libsvtav1.c
++++ b/libavcodec/libsvtav1.c
+@@ -31,6 +31,7 @@
+ #include "libavutil/imgutils.h"
+ #include "libavutil/base64.h"
+ #include "libavutil/intreadwrite.h"
++#include "libavutil/hdr_dynamic_metadata.h"
+ #include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+@@ -38,7 +39,9 @@
+ #include "libavutil/avassert.h"
+ 
+ #include "codec_internal.h"
++#include "bytestream.h"
+ #include "dovi_rpu.h"
++#include "itut35.h"
+ #include "encode.h"
+ #include "avcodec.h"
+ #include "profiles.h"
+@@ -533,6 +536,35 @@ static av_cold int eb_enc_init(AVCodecContext *avctx)
+     return alloc_buffer(&svt_enc->enc_params, svt_enc);
+ }
+ 
++/* HDR10+ frame metadata as an ITU-T T.35 message. Returns its size, 0 without metadata. */
++static int hdr_plus_to_t35(const AVFrame *frame, uint8_t **data)
++{
++    const AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
++    size_t size;
++    uint8_t *p;
++    int ret;
++
++    *data = NULL;
++    if (!sd)
++        return 0;
++    ret = av_dynamic_hdr_plus_to_t35((const AVDynamicHDRPlus *)sd->data, NULL, &size);
++    if (ret < 0)
++        return ret;
++    p = *data = av_malloc(size + 6);
++    if (!p)
++        return AVERROR(ENOMEM);
++    bytestream_put_byte(&p, ITU_T_T35_COUNTRY_CODE_US);
++    bytestream_put_be16(&p, ITU_T_T35_PROVIDER_CODE_SAMSUNG);
++    bytestream_put_be16(&p, 0x0001); /* provider_oriented_code */
++    bytestream_put_byte(&p, 0x04);   /* application_identifier */
++    ret = av_dynamic_hdr_plus_to_t35((const AVDynamicHDRPlus *)sd->data, &p, &size);
++    if (ret < 0) {
++        av_freep(data);
++        return ret;
++    }
++    return size + 6;
++}
++
+ static int eb_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+ {
+     SvtContext           *svt_enc = avctx->priv_data;
+@@ -595,6 +627,17 @@ static int eb_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+         return AVERROR_INVALIDDATA;
+     }
+ 
++    {
++        uint8_t *t35;
++        int size = hdr_plus_to_t35(frame, &t35);
++        if (size > 0) {
++            ret = svt_add_metadata(headerPtr, EB_AV1_METADATA_TYPE_ITUT_T35, t35, size);
++            av_free(t35);
++            if (ret < 0)
++                return AVERROR(ENOMEM);
++        }
++    }
++
+ 
+     svt_ret = svt_av1_enc_send_picture(svt_enc->svt_handle, headerPtr);
+     if (svt_ret != EB_ErrorNone)
+diff --git a/libavcodec/libx265.c b/libavcodec/libx265.c
+index 5b54ccb..bc97b1a 100644
+--- a/libavcodec/libx265.c
++++ b/libavcodec/libx265.c
+@@ -30,13 +30,16 @@
+ #include "libavutil/avassert.h"
+ #include "libavutil/buffer.h"
+ #include "libavutil/internal.h"
++#include "libavutil/hdr_dynamic_metadata.h"
+ #include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
+ #include "avcodec.h"
+ #include "codec_internal.h"
++#include "bytestream.h"
+ #include "dovi_rpu.h"
++#include "itut35.h"
+ #include "encode.h"
+ #include "atsc_a53.h"
+ #include "sei.h"
+@@ -718,6 +721,35 @@ static void free_picture(libx265Context *ctx, x265_picture *pic)
+     sei->numPayloads = 0;
+ }
+ 
++/* HDR10+ frame metadata as an ITU-T T.35 message. Returns its size, 0 without metadata. */
++static int hdr_plus_to_t35(const AVFrame *frame, uint8_t **data)
++{
++    const AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
++    size_t size;
++    uint8_t *p;
++    int ret;
++
++    *data = NULL;
++    if (!sd)
++        return 0;
++    ret = av_dynamic_hdr_plus_to_t35((const AVDynamicHDRPlus *)sd->data, NULL, &size);
++    if (ret < 0)
++        return ret;
++    p = *data = av_malloc(size + 6);
++    if (!p)
++        return AVERROR(ENOMEM);
++    bytestream_put_byte(&p, ITU_T_T35_COUNTRY_CODE_US);
++    bytestream_put_be16(&p, ITU_T_T35_PROVIDER_CODE_SAMSUNG);
++    bytestream_put_be16(&p, 0x0001); /* provider_oriented_code */
++    bytestream_put_byte(&p, 0x04);   /* application_identifier */
++    ret = av_dynamic_hdr_plus_to_t35((const AVDynamicHDRPlus *)sd->data, &p, &size);
++    if (ret < 0) {
++        av_freep(data);
++        return ret;
++    }
++    return size + 6;
++}
++
+ static int libx265_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
+                                 const AVFrame *pic, int *got_packet)
+ {
+@@ -813,6 +845,27 @@ static int libx265_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
+             }
+         }
+ 
++        {
++            uint8_t *t35;
++            int t35_size = hdr_plus_to_t35(pic, &t35);
++            if (t35_size > 0) {
++                x265_sei_payload *sei_payload;
++                void *tmp = av_fast_realloc(ctx->sei_data, &ctx->sei_data_size,
++                                            (sei->numPayloads + 1) * sizeof(*sei_payload));
++                if (!tmp) {
++                    av_free(t35);
++                    free_picture(ctx, &x265pic);
++                    return AVERROR(ENOMEM);
++                }
++                ctx->sei_data = tmp;
++                sei->payloads = ctx->sei_data;
++                sei_payload = &sei->payloads[sei->numPayloads++];
++                sei_payload->payload     = t35;
++                sei_payload->payloadSize = t35_size;
++                sei_payload->payloadType = (SEIPayloadType)SEI_TYPE_USER_DATA_REGISTERED_ITU_T_T35;
++            }
++        }
++
+         if (ctx->udu_sei) {
+             for (i = 0; i < pic->nb_side_data; i++) {
+                 AVFrameSideData *side_data = pic->side_data[i];
+diff --git a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+index 92428e8..1605b21 100644
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -136,6 +136,8 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+                                                      AVFrame *frame)
+ {
+     int i;
++    /* P010 has the same layout with two bytes per sample. */
++    const int bytes = avctx->pix_fmt == AV_PIX_FMT_P010 ? 2 : 1;
+     uint8_t *src = NULL;
+ 
+     for (i = 0; i < 2; i++) {
+@@ -146,13 +148,13 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+             height = avctx->height;
+ 
+             src += s->crop_top * s->stride;
+-            src += s->crop_left;
++            src += s->crop_left * bytes;
+         } else if (i == 1) {
+             height = avctx->height / 2;
+ 
+             src += s->slice_height * s->stride;
+             src += s->crop_top * s->stride;
+-            src += s->crop_left;
++            src += s->crop_left * bytes;
+         }
+ 
+         if (frame->linesize[i] == s->stride) {
+@@ -162,9 +164,9 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+             uint8_t *dst = frame->data[i];
+ 
+             if (i == 0) {
+-                width = avctx->width;
++                width = avctx->width * bytes;
+             } else if (i == 1) {
+-                width = FFMIN(frame->linesize[i], FFALIGN(avctx->width, 2));
++                width = FFMIN(frame->linesize[i], FFALIGN(avctx->width, 2) * bytes);
+             }
+ 
+             for (j = 0; j < height; j++) {
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 83ed965..62e7ca4 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -30,6 +30,7 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/intreadwrite.h"
++#include "libavutil/pixdesc.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
+ 
+@@ -436,6 +437,10 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+         ff_AMediaFormat_setInt32(format, "width", avctx->width);
+         ff_AMediaFormat_setInt32(format, "height", avctx->height);
++        /* Without asking, some decoders hand 10-bit video over with 8 bits. */
++        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(avctx->pix_fmt);
++        if (desc && desc->comp[0].depth == 10)
++            ff_AMediaFormat_setInt32(format, "color-format", 0x36 /* COLOR_FormatYUVP010 */);
+     } else {
+         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
+         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 9b91c8e..17eebb4 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -190,6 +190,7 @@ static uint64_t mcdec_map_channel_mask(AVCodecContext *avctx,
+ 
+ enum {
+     COLOR_FormatYUV420Planar                              = 0x13,
++    COLOR_FormatYUVP010                                   = 0x36,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+@@ -209,6 +210,7 @@ static const struct {
+ 
+     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
+     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
+@@ -490,6 +492,7 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
+         ff_mediacodec_sw_buffer_copy_yuv420_planar(avctx, s, data, size, info, frame);
+         break;
+     case COLOR_FormatYUV420SemiPlanar:
++    case COLOR_FormatYUVP010:
+     case COLOR_QCOM_FormatYUV420SemiPlanar:
+     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+         ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(avctx, s, data, size, info, frame);
+diff --git a/libavcodec/mediacodecenc.c b/libavcodec/mediacodecenc.c
+index 35a2b53..a760a66 100644
+--- a/libavcodec/mediacodecenc.c
++++ b/libavcodec/mediacodecenc.c
+@@ -29,6 +29,9 @@
+ #include "libavutil/imgutils.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
++#include "libavutil/mastering_display_metadata.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/frame.h"
+ #include "libavutil/thread.h"
+ 
+ #include "avcodec.h"
+@@ -107,6 +110,7 @@ typedef struct MediaCodecEncContext {
+ enum {
+     COLOR_FormatYUV420Planar                              = 0x13,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
++    COLOR_FormatYUVP010                                   = 0x36,
+     COLOR_FormatSurface                                   = 0x7F000789,
+ };
+ 
+@@ -116,6 +120,7 @@ static const struct {
+ } color_formats[] = {
+     { COLOR_FormatYUV420Planar,         AV_PIX_FMT_YUV420P },
+     { COLOR_FormatYUV420SemiPlanar,     AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,              AV_PIX_FMT_P010LE  },
+     { COLOR_FormatSurface,              AV_PIX_FMT_MEDIACODEC },
+ };
+ 
+@@ -123,6 +128,7 @@ static const enum AVPixelFormat avc_pix_fmts[] = {
+     AV_PIX_FMT_MEDIACODEC,
+     AV_PIX_FMT_YUV420P,
+     AV_PIX_FMT_NV12,
++    AV_PIX_FMT_P010LE,
+     AV_PIX_FMT_NONE
+ };
+ 
+@@ -238,6 +244,12 @@ static void copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame,
+ 
+         dst_linesize[0] = s->width;
+         dst_linesize[1] = s->width;
++    } else if (avctx->pix_fmt == AV_PIX_FMT_P010LE) {
++        dst_data[0] = dst;
++        dst_data[1] = dst + s->width * s->height * 2;
++
++        dst_linesize[0] = s->width * 2;
++        dst_linesize[1] = s->width * 2;
+     } else {
+         av_assert0(0);
+     }
+@@ -247,6 +259,34 @@ static void copy_frame_to_buffer(AVCodecContext *avctx, const AVFrame *frame,
+ }
+ 
+ 
++/* CTA-861.3 static metadata, the layout of MediaFormat.KEY_HDR_STATIC_INFO. */
++static void set_hdr_static_info(AVCodecContext *avctx, FFAMediaFormat *format)
++{
++    const AVFrameSideData *sd = av_frame_side_data_get(avctx->decoded_side_data,
++        avctx->nb_decoded_side_data, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++    const AVMasteringDisplayMetadata *m = sd ? (const AVMasteringDisplayMetadata *)sd->data : NULL;
++    const AVContentLightMetadata *l;
++    uint8_t info[25] = { 0 };
++
++    if (!m || !m->has_primaries || !m->has_luminance)
++        return;
++    for (int i = 0; i < 3; i++)
++        for (int j = 0; j < 2; j++)
++            AV_WL16(info + 1 + i * 4 + j * 2, av_rescale_q(1, m->display_primaries[i][j], (AVRational){ 1, 50000 }));
++    for (int j = 0; j < 2; j++)
++        AV_WL16(info + 13 + j * 2, av_rescale_q(1, m->white_point[j], (AVRational){ 1, 50000 }));
++    AV_WL16(info + 17, av_clip_uint16(lrint(av_q2d(m->max_luminance))));
++    AV_WL16(info + 19, av_clip_uint16(lrint(av_q2d(m->min_luminance) * 10000)));
++    sd = av_frame_side_data_get(avctx->decoded_side_data,
++        avctx->nb_decoded_side_data, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++    if (sd) {
++        l = (const AVContentLightMetadata *)sd->data;
++        AV_WL16(info + 21, av_clip_uint16(l->MaxCLL));
++        AV_WL16(info + 23, av_clip_uint16(l->MaxFALL));
++    }
++    ff_AMediaFormat_setBuffer(format, "hdr-static-info", info, sizeof(info));
++}
++
+ static void on_error(FFAMediaCodec *codec, void *userdata, int error,
+                      const char *detail)
+ {
+@@ -547,6 +587,11 @@ static av_cold int mediacodec_init(AVCodecContext *avctx)
+     ff_AMediaFormat_setInt32(format, "i-frame-interval", gop);
+ 
+     ret = ff_AMediaCodecProfile_getProfileFromAVCodecContext(avctx);
++    if (avctx->pix_fmt == AV_PIX_FMT_P010LE) {
++        /* Main10 has the same value in HEVCProfileLevel and AV1ProfileLevel. */
++        ret = 0x2;
++        set_hdr_static_info(avctx, format);
++    }
+     if (ret > 0) {
+         av_log(avctx, AV_LOG_DEBUG, "set profile to 0x%x\n", ret);
+         ff_AMediaFormat_setInt32(format, "profile", ret);

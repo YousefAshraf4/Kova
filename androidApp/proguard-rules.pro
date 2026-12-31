@@ -1,0 +1,2 @@
+-keep class app.kova.Native { native <methods>; }
+-dontwarn java.lang.management.**
